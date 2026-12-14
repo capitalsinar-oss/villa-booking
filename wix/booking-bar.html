@@ -36,13 +36,15 @@
 <script>
 (function () {
   var BOOK = "https://book.oasisuluwatu.com";
-  var KEYS = ["utm_source","utm_medium","utm_campaign","utm_content","utm_term","fbclid","gclid"];
+  var KEYS = ["utm_source","utm_medium","utm_campaign","utm_content","utm_term","fbclid","gclid","ref"];
 
   function src() {
     var s = {};
     try { s = JSON.parse(sessionStorage.getItem("oasis_src") || "{}"); } catch (e) {}
     var p = new URLSearchParams(location.search);
     KEYS.forEach(function (k) { if (p.get(k)) s[k] = p.get(k).slice(0, 200); });
+    // The site the visitor came from (e.g. l.instagram.com, google.com, chatgpt.com), kept for the booking record.
+    try { var rh = document.referrer ? new URL(document.referrer).hostname : ""; if (rh && !/oasisuluwatu\.com$/.test(rh) && !s.ref) s.ref = rh.slice(0, 100); } catch (e) {}
     try { sessionStorage.setItem("oasis_src", JSON.stringify(s)); } catch (e) {}
     return s;
   }

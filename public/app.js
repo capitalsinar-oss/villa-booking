@@ -117,7 +117,7 @@
   function iso(dt) { var z = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000); return z.toISOString().slice(0, 10); }
 
   // ---------- tracking: keep the ad source for the whole visit ----------
-  var TRACK_KEYS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid", "from"];
+  var TRACK_KEYS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid", "from", "ref"];
   function store(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
   function load(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
   (function captureSource() {
@@ -126,10 +126,21 @@
     TRACK_KEYS.forEach(function (k) { if (p.get(k)) saved[k] = p.get(k).slice(0, 200); });
     if (!saved.landing) { saved.landing = location.href.slice(0, 500); saved.referrer = document.referrer.slice(0, 300); }
     store("oasis_src", JSON.stringify(saved));
+    // First visit, kept 60 days in this browser, so a guest who comes back later to book is still traced.
+    try {
+      var first = JSON.parse(localStorage.getItem("oasis_first") || "null");
+      if (!first || Date.now() - first.at > 60 * 864e5) {
+        first = { at: Date.now() };
+        TRACK_KEYS.forEach(function (k) { if (saved[k]) first[k] = saved[k]; });
+        first.landing = saved.landing; first.referrer = saved.referrer;
+        localStorage.setItem("oasis_first", JSON.stringify(first));
+      }
+    } catch (e) {}
   })();
   function cookie(n) { var m = document.cookie.match(new RegExp("(?:^|; )" + n + "=([^;]*)")); return m ? decodeURIComponent(m[1]) : ""; }
   function tracking() {
     var t = {}; try { t = JSON.parse(load("oasis_src") || "{}"); } catch (e) {}
+    try { var f = JSON.parse(localStorage.getItem("oasis_first") || "null"); if (f) t.first = f; } catch (e) {}
     // For server-side reporting: Meta browser ids and the Google Analytics client id.
     t.fbp = cookie("_fbp") || undefined; t.fbc = cookie("_fbc") || undefined;
     var ga = cookie("_ga").split("."); if (ga.length >= 4) t.gaClientId = ga[2] + "." + ga[3];

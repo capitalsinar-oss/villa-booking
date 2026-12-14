@@ -433,6 +433,8 @@ app.post("/api/book", async (req, res) => {
     // Instant email to Balinest's reservations inbox with everything Guesty
     // can't hold (special requests, children's ages, WhatsApp). Never blocks the guest.
     sendBookingAlert({ data, guest, stay }).catch((e) => console.error("alert_failed:", e.message));
+    // Where the guest came from, kept for good in Jayne's Azure inbox (Render only keeps logs for about a week).
+    sendSourceRecord({ data, guest, stay, tracking }).catch((e) => console.error("source_failed:", e.message));
     // Server-side conversion reporting (Meta Conversions API, Google Analytics), so a
     // booking still counts when an ad blocker stops the browser tags. Off until keys are set.
     reportPurchase({ data, guest, stay, tracking, req }).catch((e) => console.error("report_failed:", e.message));
@@ -460,6 +462,62 @@ function niceDate(iso) {
   const d = new Date(iso + "T00:00:00Z");
   return isNaN(d) ? String(iso || "") : d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 }
+// Plain-words channel from the tracking the booking page sends.
+function channelOf(t) {
+  t = t || {};
+  const u = String(t.utm_source || "").toLowerCase(), from = String(t.from || "").toLowerCase();
+  let ref = String(t.ref || "");
+  if (!ref && t.referrer) { try { ref = new URL(t.referrer).hostname; } catch (e) {} }
+  ref = ref.toLowerCase();
+  if (t.fbclid || /facebook|instagram|meta|\bfb\b|\big\b/.test(u)) return t.utm_medium && /paid|cpc|ad/.test(String(t.utm_medium)) ? "Meta ad" : "Instagram / Facebook";
+  if (t.gclid) return "Google ad";
+  if (/chatgpt|openai/.test(u) || /chatgpt|openai/.test(ref)) return "ChatGPT";
+  if (/perplexity|claude|gemini|copilot/.test(ref)) return "AI assistant (" + ref + ")";
+  if (from.startsWith("ig-")) return "Instagram DM (" + from.slice(3) + ")";
+  if (from === "wa-enquiry") return "WhatsApp enquiry link";
+  if (/instagram/.test(ref)) return "Instagram";
+  if (/facebook|fb\.com/.test(ref)) return "Facebook";
+  if (/google\./.test(ref)) return "Google search";
+  if (/bing|duckduckgo|yahoo/.test(ref)) return "Search (" + ref + ")";
+  if (u) return "Tagged link: " + u;
+  if (from.startsWith("site")) return "oasisuluwatu.com (" + from.replace(/^site-?/, "") + "), no earlier source";
+  if (ref) return "Link from " + ref;
+  return "Direct (typed or bookmarked; no source)";
+}
+async function sendSourceRecord({ data, guest, stay, tracking }) {
+  const key = process.env.RESEND_API_KEY;
+  const to = (process.env.SOURCE_LOG_TO || "capitalsinar@gmail.com").split(",").map((x) => x.trim()).filter(Boolean);
+  if (!key || !to.length) return;
+  const t = tracking || {}, f = t.first || null, s = stay || {};
+  const villa = VILLA_NAMES[s.villa] || s.villa || "Villa";
+  const code = data.confirmationCode || data._id;
+  const fields = (o) => ["from", "ref", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "referrer", "landing"]
+    .filter((k) => o && o[k]).map((k) => "  " + k + ": " + String(o[k]).slice(0, 300))
+    .concat(o && o.fbclid ? ["  fbclid: yes (Meta click)"] : []).concat(o && o.gclid ? ["  gclid: yes (Google ad click)"] : []);
+  const lines = [
+    "Booking: " + code + " · " + villa + " · " + niceDate(s.checkin) + " to " + niceDate(s.checkout),
+    "Guest: " + ((guest?.firstName || "") + " " + (guest?.lastName || "")).trim(),
+    "Paid: " + (s.total ? (s.currency || "IDR") + " " + Math.round(s.total).toLocaleString("en-US") : ""),
+    "",
+    "THIS VISIT: " + channelOf(t),
+    ...fields(t),
+    "",
+    "FIRST VISIT" + (f ? " (" + new Date(f.at).toISOString().slice(0, 10) + "): " + channelOf(f) : ": same as this visit"),
+    ...(f ? fields(f) : []),
+  ];
+  const r = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: "Oasis website bookings <bookings@mail.oasisuluwatu.com>",
+      to,
+      subject: "Booking source: " + code + " · " + villa + " · " + channelOf(f || t),
+      text: lines.join("\n"),
+    }),
+  });
+  console.log("SOURCE", r.status, (await r.text()).slice(0, 120));
+}
+
 async function sendBookingAlert({ data, guest, stay }) {
   const key = process.env.RESEND_API_KEY;
   if (!key) return;
