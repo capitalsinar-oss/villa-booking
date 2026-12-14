@@ -362,7 +362,14 @@ async function reportPurchase({ data, guest, stay, tracking, req }) {
 
 // Checks the server-side reporting keys work, without sending any event. Shows no secrets.
 app.get("/api/report-status", async (req, res) => {
-  const out = { meta: "off", ga4: process.env.GA4_API_SECRET ? "key set" : "off" };
+  const out = { meta: "off", ga4: process.env.GA4_API_SECRET ? "key set" : "off", notion: "off" };
+  if (process.env.NOTION_TOKEN) {
+    try {
+      const r = await fetch("https://api.notion.com/v1/databases/" + GUEST_STAYS_DB, { headers: { Authorization: "Bearer " + process.env.NOTION_TOKEN, "Notion-Version": "2022-06-28" } });
+      const j = await r.json();
+      out.notion = r.ok ? "ok (" + ((j.title || [])[0]?.plain_text || "database") + (j.properties && j.properties["Booked via"] ? ", Booked via column found)" : ", Booked via column MISSING)") : "error: " + (j.message || r.status);
+    } catch (e) { out.notion = "error: " + e.message; }
+  }
   if (process.env.META_CAPI_TOKEN) {
     try {
       const pixelId = process.env.META_PIXEL_ID || "1081596576728068";
@@ -433,8 +440,9 @@ app.post("/api/book", async (req, res) => {
     // Instant email to Balinest's reservations inbox with everything Guesty
     // can't hold (special requests, children's ages, WhatsApp). Never blocks the guest.
     sendBookingAlert({ data, guest, stay }).catch((e) => console.error("alert_failed:", e.message));
-    // Where the guest came from, kept for good in Jayne's Azure inbox (Render only keeps logs for about a week).
-    sendSourceRecord({ data, guest, stay, tracking }).catch((e) => console.error("source_failed:", e.message));
+    // The stay and where the guest came from go straight into Notion "Guest stays", the central record
+    // (Jayne, 14 Dec 2026). Render only keeps logs for about a week, so the source must not live there.
+    recordStay({ data, guest, stay, tracking }).catch((e) => console.error("notion_failed:", e.message));
     // Server-side conversion reporting (Meta Conversions API, Google Analytics), so a
     // booking still counts when an ad blocker stops the browser tags. Off until keys are set.
     reportPurchase({ data, guest, stay, tracking, req }).catch((e) => console.error("report_failed:", e.message));
@@ -484,38 +492,48 @@ function channelOf(t) {
   if (ref) return "Link from " + ref;
   return "Direct (typed or bookmarked; no source)";
 }
-async function sendSourceRecord({ data, guest, stay, tracking }) {
-  const key = process.env.RESEND_API_KEY;
-  const to = (process.env.SOURCE_LOG_TO || "capitalsinar@gmail.com").split(",").map((x) => x.trim()).filter(Boolean);
-  if (!key || !to.length) return;
-  const t = tracking || {}, f = t.first || null, s = stay || {};
-  const villa = VILLA_NAMES[s.villa] || s.villa || "Villa";
-  const code = data.confirmationCode || data._id;
-  const fields = (o) => ["from", "ref", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "referrer", "landing"]
-    .filter((k) => o && o[k]).map((k) => "  " + k + ": " + String(o[k]).slice(0, 300))
-    .concat(o && o.fbclid ? ["  fbclid: yes (Meta click)"] : []).concat(o && o.gclid ? ["  gclid: yes (Google ad click)"] : []);
-  const lines = [
-    "Booking: " + code + " · " + villa + " · " + niceDate(s.checkin) + " to " + niceDate(s.checkout),
-    "Guest: " + ((guest?.firstName || "") + " " + (guest?.lastName || "")).trim(),
-    "Paid: " + (s.total ? (s.currency || "IDR") + " " + Math.round(s.total).toLocaleString("en-US") : ""),
-    "",
-    "THIS VISIT: " + channelOf(t),
-    ...fields(t),
-    "",
-    "FIRST VISIT" + (f ? " (" + new Date(f.at).toISOString().slice(0, 10) + "): " + channelOf(f) : ": same as this visit"),
-    ...(f ? fields(f) : []),
-  ];
-  const r = await fetch("https://api.resend.com/emails", {
+const GUEST_STAYS_DB = process.env.NOTION_GUEST_STAYS_DB || "f215a0fe3d9e4f689c3e8342aae2cea4";
+const NOTION_VILLA = { palem: "Palem", kapuk: "Kapuk", jati: "Jati", ceylon: "Ceylon" };
+function sourceText(t) {
+  t = t || {};
+  const f = t.first || null;
+  const tags = (o) => ["from", "ref", "utm_source", "utm_medium", "utm_campaign", "utm_content"]
+    .filter((k) => o && o[k]).map((k) => k + "=" + String(o[k]).slice(0, 80))
+    .concat(o && o.fbclid ? ["Meta click"] : []).concat(o && o.gclid ? ["Google ad click"] : []);
+  let out = channelOf(f || t);
+  if (f && channelOf(f) !== channelOf(t)) out += " (first visit " + new Date(f.at).toISOString().slice(0, 10) + "); booked after: " + channelOf(t);
+  const all = tags(f || {}).concat(f ? tags(t) : tags(t));
+  if (all.length) out += ". Tags: " + [...new Set(all)].join(", ");
+  if (t.landing) out += ". Landed on: " + String((f && f.landing) || t.landing).slice(0, 200);
+  return out.slice(0, 1900);
+}
+async function recordStay({ data, guest, stay, tracking }) {
+  const token = process.env.NOTION_TOKEN;
+  if (!token) { console.log("NOTION skipped: no NOTION_TOKEN; source was", sourceText(tracking)); return; }
+  const s = stay || {};
+  const name = ((guest?.firstName || "") + " " + (guest?.lastName || "")).trim() || "Website guest";
+  const props = {
+    Guest: { title: [{ text: { content: name } }] },
+    "Booking code": { rich_text: [{ text: { content: String(data.confirmationCode || data._id || "") } }] },
+    Channel: { select: { name: "Direct" } },
+    Source: { select: { name: "Booking page" } },
+    "Stay type": { select: { name: "Guest" } },
+    "Booked via": { rich_text: [{ text: { content: sourceText(tracking) } }] },
+    ...(NOTION_VILLA[s.villa] ? { Villa: { select: { name: NOTION_VILLA[s.villa] } } } : {}),
+    ...(s.checkin ? { "Check-in": { date: { start: s.checkin } } } : {}),
+    ...(s.checkout ? { "Check-out": { date: { start: s.checkout } } } : {}),
+    ...((s.adults || s.children) ? { Guests: { number: (Number(s.adults) || 0) + (Number(s.children) || 0) } } : {}),
+    ...((s.whatsapp || guest?.phone) ? { "Guest phone": { phone_number: String(s.whatsapp || guest.phone).slice(0, 40) } } : {}),
+    Notes: { rich_text: [{ text: { content: ("Booked on book.oasisuluwatu.com " + new Date().toISOString().slice(0, 10) +
+      (s.total ? ", paid " + (s.currency || "IDR") + " " + Math.round(s.total).toLocaleString("en-US") : "") +
+      (s.occasion ? ". Requests: " + s.occasion : "")).slice(0, 1900) } }] },
+  };
+  const r = await fetch("https://api.notion.com/v1/pages", {
     method: "POST",
-    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      from: "Oasis website bookings <bookings@mail.oasisuluwatu.com>",
-      to,
-      subject: "Booking source: " + code + " · " + villa + " · " + channelOf(f || t),
-      text: lines.join("\n"),
-    }),
+    headers: { Authorization: "Bearer " + token, "Notion-Version": "2022-06-28", "Content-Type": "application/json" },
+    body: JSON.stringify({ parent: { database_id: GUEST_STAYS_DB }, properties: props }),
   });
-  console.log("SOURCE", r.status, (await r.text()).slice(0, 120));
+  console.log("NOTION", r.status, (await r.text()).slice(0, 200));
 }
 
 async function sendBookingAlert({ data, guest, stay }) {
